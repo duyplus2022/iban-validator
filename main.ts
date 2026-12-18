@@ -10,17 +10,16 @@
 //     rearranged number (first 4 characters moved to the end, letters read
 //     as 10..35) is 1 mod 97; the answer is "CC VALID" or "CC INVALID".
 //
-// One pass over the input bytes, driven by per-byte tables: NORM maps a
-// byte to its upper-case form, CLASS says digit / letter / other. Spaces
-// are skipped as bytes arrive and the first 35 normalized bytes of a line
-// are kept in a scratch array so the checksum can run over them at the
-// line's end. A line's answer is decided early in most junk cases — a
-// non-letter in the first two places, a pattern break, or a 35th
-// character — and the rest of such a line is skipped with one native
-// indexOf search for its newline instead of a byte-by-byte walk. The
-// checksum folds two characters per step (combined multiplier 100, 1000
-// or 10000) and reduces mod 97 once per pair, keeping every intermediate
-// an exact integer in a double. Output bytes go into one preallocated
+// One pass over the input bytes, driven by one packed per-byte table
+// (upper-cased byte + class in a single lookup). Each line runs in
+// phases — the two leading letters, the two check digits, then a tight
+// body loop — and the mod-97 checksum is folded during the scan: the
+// head (first four characters, always 6 expanded digits) and the body
+// accumulate separate remainders, combined at the line's end as
+// (bodyRem * 27 + headRem) mod 97. A line whose answer is decided
+// early — a non-letter up front, a pattern break, a 35th character —
+// is skipped with one native indexOf search for its newline instead
+// of a byte-by-byte walk. Output bytes go into one preallocated
 // buffer sized from the input's newline count.
 
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -47,30 +46,16 @@ for (let b = 48; b <= 57; b++) { ACT[b] = b | 256; VAL[b] = b - 48; MUL[b] = 10;
 for (let b = 65; b <= 90; b++) { ACT[b] = b | 512; VAL[b] = b - 55; MUL[b] = 100; }
 for (let b = 97; b <= 122; b++) ACT[b] = (b - 32) | 512;
 
-// The rearranged order is scratch[4..n-1] then scratch[0..3]; it is
-// copied into ord once, then folded four characters per step:
-// rem * (m1*m2*m3*m4) + ((v1*m2 + v2)*m3 + v3)*m4 + v4, one mod 97
-// per group of four. The combined multiplier is at most 100^4, so
-// rem stays under 97 * 1e8 + 35353535 — exact in a double.
-const ord = new Uint8Array(40);
-function checksumOk(scratch, n) {
-  let m = 0;
-  for (let k = 4; k < n; k++) ord[m++] = scratch[k];
-  ord[m++] = scratch[0]; ord[m++] = scratch[1];
-  ord[m++] = scratch[2]; ord[m++] = scratch[3];
-  let rem = 0;
-  let k = 0;
-  for (; k + 3 < m; k += 4) {
-    const b1 = ord[k], b2 = ord[k + 1], b3 = ord[k + 2], b4 = ord[k + 3];
-    const m2 = MUL[b2], m3 = MUL[b3], m4 = MUL[b4];
-    rem = (rem * (MUL[b1] * m2 * m3 * m4) + ((VAL[b1] * m2 + VAL[b2]) * m3 + VAL[b3]) * m4 + VAL[b4]) % 97;
-  }
-  for (; k < m; k++) {
-    const b = ord[k];
-    rem = (rem * MUL[b] + VAL[b]) % 97;
-  }
-  return rem === 1;
-}
+// The checksum is folded during the scan itself, in two parts. The
+// rearranged number is the body (characters from position 4 on)
+// followed by the head (the first four characters), and the head
+// always expands to exactly 6 digits (two letters + two check
+// digits), so the total mod 97 is (bodyRem * 10^6 + headRem) mod 97
+// with 10^6 mod 97 = 27. headRem is folded from the first four
+// characters as they are read; bodyRem folds each body character
+// (rem * MUL + VAL) with a lazy reduction whenever rem passes 1e12,
+// which keeps every intermediate an exact integer in a double and
+// saves both the scratch writes and a second checksum pass.
 
 // Size the output buffer from the newline count (each answer is at most
 // "CC INVALID\n" = 11 bytes), with one spare line for a tail without LF.
@@ -79,7 +64,6 @@ for (let p = buf.indexOf(10); p !== -1; p = buf.indexOf(10, p + 1)) lineCount++;
 const out = Buffer.allocUnsafe(lineCount * 11 + 11);
 let op = 0;
 
-const scratch = new Uint8Array(40);
 const len = buf.length;
 let i = 0;
 
@@ -117,7 +101,7 @@ while (i < len) {
   let act = ACT[raw];
   if ((act >> 8) !== 2) { writeXX(); skipLine(); continue; }
   const c0 = act & 255;
-  scratch[0] = c0;
+  let headRem = VAL[c0];
   i++;
 
   // Phase 2: second non-space byte must be a letter A-Z.
@@ -129,7 +113,7 @@ while (i < len) {
   act = ACT[raw];
   if ((act >> 8) !== 2) { writeXX(); skipLine(); continue; }
   const c1 = act & 255;
-  scratch[1] = c1;
+  headRem = headRem * 100 + VAL[c1];
   i++;
 
   // Phase 3: two check digits.
@@ -142,12 +126,15 @@ while (i < len) {
     if (i >= len || raw === 10) { pat = 0; break; }
     act = ACT[raw];
     if ((act >> 8) !== 1) { pat = 0; break; }
-    scratch[n++] = act & 255;
+    headRem = headRem * 10 + VAL[act & 255];
+    n++;
     i++;
   }
   if (pat === 0) { writeCC(c0, c1, false); skipLine(); continue; }
 
-  // Phase 4: body — letters and digits only, at most 34 in all.
+  // Phase 4: body — letters and digits only, at most 34 in all,
+  // folding the checksum remainder as bytes arrive.
+  let bodyRem = 0;
   while (i < len) {
     raw = buf[i];
     if (raw === 10) { i++; break; }
@@ -155,11 +142,14 @@ while (i < len) {
     if (raw === 32) continue;
     act = ACT[raw];
     if ((act >> 8) === 0) { pat = 0; break; }
-    scratch[n++] = act & 255;
+    const b = act & 255;
+    bodyRem = bodyRem * MUL[b] + VAL[b];
+    if (bodyRem >= 1e12) bodyRem %= 97;
+    n++;
     if (n > 34) { pat = 0; break; }
   }
   if (pat === 0) { writeCC(c0, c1, false); skipLine(); continue; }
-  writeCC(c0, c1, n >= 15 && checksumOk(scratch, n));
+  writeCC(c0, c1, n >= 15 && (bodyRem * 27 + headRem) % 97 === 1);
 }
 
 mkdirSync(outputDir, { recursive: true });

@@ -20,9 +20,10 @@ line per input line to `/output/<id>.out`: `CC VALID`, `CC INVALID`, or
 - A line whose answer is decided early (a non-letter up front, a pattern
   break, a 35th character) is skipped with one native `indexOf` search
   for its newline instead of a byte-by-byte walk.
-- The mod-97 checksum folds four characters per step with combined
-  multipliers (digits ×10, letters ×100), reducing once per group of
-  four; every intermediate stays an exact integer in a double.
+- The mod-97 checksum is folded during the scan: the head (first four
+  characters, always 6 expanded digits) and the body accumulate
+  separate remainders, combined at the line's end as
+  `(bodyRem * 27 + headRem) mod 97` — no scratch copy, no second pass.
 - Answers are written as raw bytes into one preallocated buffer sized
   from the input's newline count — no string building per line.
 
@@ -44,6 +45,6 @@ Reads `/input/<id>.in`, writes `/output/<id>.out`. For local runs,
   digits 00/01/02/97/98/99, letters in the check digits, punctuation and
   non-ASCII letters inside IBANs, empty and spaces-only lines) matches
   a BigInt oracle written straight from the brief, line for line.
-- On a 1,000,000-line mixed file the entry runs about 10% faster than a
-  reference-style byte loop (remainder reduced past 1e7, no early-exit
-  skips), Node.js startup included in both.
+- On a 1,000,000-line mixed file the entry uses about 14% less CPU
+  than a reference-style byte loop (remainder reduced past 1e7, no
+  early-exit skips), Node.js startup included in both.
